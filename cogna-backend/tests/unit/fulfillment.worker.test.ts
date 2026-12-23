@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 type CapturedProcessor = (job: unknown) => Promise<unknown>
 let capturedProcessor: CapturedProcessor | null = null
@@ -29,6 +29,25 @@ import { getProvider } from '@/providers/provider.factory'
 
 function makeMockJob(data: Record<string, unknown>) {
   return { id: 'job-1', data, updateProgress: vi.fn().mockResolvedValue(undefined) }
+}
+
+type FailedListener = (job: unknown, err: Error) => void
+
+/** Returns the listener the worker registered for BullMQ's `failed` event. */
+function getFailedListener(): FailedListener {
+  const call = mockWorkerInstance.on.mock.calls.find(([event]) => event === 'failed')
+  if (!call) throw new Error('The worker did not register a failed listener')
+  return call[1] as FailedListener
+}
+
+/** A job that has failed; by default it has used all 3 of its attempts. */
+function makeFailedJob(data: Record<string, unknown>, attemptsMade = 3) {
+  return { id: 'job-1', data, attemptsMade, opts: { attempts: 3 } }
+}
+
+/** Lets promises that a listener started without awaiting settle. */
+function flushPromises(): Promise<void> {
+  return new Promise(resolve => setImmediate(resolve))
 }
 
 const mockOrder = {
@@ -81,5 +100,26 @@ describe('Fulfillment Worker', () => {
     vi.mocked(ProductRepository.findById).mockResolvedValueOnce(null)
 
     await expect(capturedProcessor!(makeMockJob({ orderId: 'bad-id', productId: 'bad-id' }))).rejects.toThrow('Order or product not found')
+  })
+
+  describe('failed job listener', () => {
+    let errorSpy: ReturnType<typeof vi.spyOn>
+
+    beforeEach(() => {
+      errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    })
+
+    afterEach(() => {
+      errorSpy.mockRestore()
+    })
+
+    it('does not mark an order as failed when the failed job has no order (status poll)', async () => {
+      const pollJob = makeFailedJob({ orderId: '', productId: '', userId: '' })
+
+      getFailedListener()(pollJob, new Error('reads are blocked'))
+      await flushPromises()
+
+      expect(OrderRepository.updateStatus).not.toHaveBeenCalled()
+    })
   })
 })
