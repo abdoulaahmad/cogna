@@ -7,6 +7,7 @@ import { FulfillmentService } from '@/services/fulfillment.service'
 import type { FulfillmentJobData, FulfillmentJobResult } from '@/types/fulfillment-job.types'
 import { FULFILLMENT_QUEUE_NAME } from '@/types/fulfillment-job.types'
 import { redactSensitiveData } from '@/utils/redact'
+import { getErrorMessage } from '@/utils/error-message'
 
 async function processFulfillmentJob(
   job: Job<FulfillmentJobData, FulfillmentJobResult>
@@ -49,6 +50,30 @@ async function processFulfillmentJob(
   return { status: result.status, providerOrderId: result.providerOrderId ?? null }
 }
 
+/**
+ * Handles a failed job: once its attempts are used up, marks its order as FAILED.
+ *
+ * Never rejects. It runs from an event listener, where a rejection would be
+ * unhandled and would exit the whole process.
+ */
+export async function handleJobFailure(
+  job: Job<FulfillmentJobData, FulfillmentJobResult> | undefined,
+  err: Error
+): Promise<void> {
+  console.error(`[fulfillment] failed job ${job?.id} for order ${job?.data.orderId}`, err.message)
+  if (!job || job.attemptsMade < (job.opts.attempts ?? 1)) return
+
+  // The repeating status-poll job has no order, so there is nothing to mark as failed.
+  const { orderId } = job.data
+  if (!orderId) return
+
+  try {
+    await OrderRepository.updateStatus(orderId, 'FAILED')
+  } catch (updateErr: unknown) {
+    console.error(`[fulfillment] could not mark order ${orderId} as FAILED:`, getErrorMessage(updateErr))
+  }
+}
+
 export function startFulfillmentWorker(): Worker<FulfillmentJobData, FulfillmentJobResult> {
   const worker = new Worker<FulfillmentJobData, FulfillmentJobResult>(
     FULFILLMENT_QUEUE_NAME,
@@ -61,10 +86,7 @@ export function startFulfillmentWorker(): Worker<FulfillmentJobData, Fulfillment
   })
 
   worker.on('failed', (job, err) => {
-    console.error(`[fulfillment] failed job ${job?.id} for order ${job?.data.orderId}`, err.message)
-    if (job && job.attemptsMade >= (job.opts.attempts ?? 1)) {
-      void OrderRepository.updateStatus(job.data.orderId, 'FAILED')
-    }
+    void handleJobFailure(job, err)
   })
 
   return worker
