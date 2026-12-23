@@ -62,7 +62,8 @@ export function startFulfillmentWorker(): Worker<FulfillmentJobData, Fulfillment
 
   worker.on('failed', (job, err) => {
     console.error(`[fulfillment] failed job ${job?.id} for order ${job?.data.orderId}`, err.message)
-    if (job && job.attemptsMade >= (job.opts.attempts ?? 1)) {
+    // The repeating status-poll job has no order, so there is nothing to mark as failed.
+    if (job && job.data.orderId && job.attemptsMade >= (job.opts.attempts ?? 1)) {
       void OrderRepository.updateStatus(job.data.orderId, 'FAILED')
     }
   })
