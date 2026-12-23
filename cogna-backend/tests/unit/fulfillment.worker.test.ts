@@ -22,7 +22,7 @@ vi.mock('@/repositories/order.repository', () => ({
 vi.mock('@/repositories/product.repository', () => ({ ProductRepository: { findById: vi.fn() } }))
 vi.mock('@/providers/provider.factory', () => ({ getProvider: vi.fn() }))
 
-import { startFulfillmentWorker } from '@/queue/fulfillment.worker'
+import { startFulfillmentWorker, handleJobFailure } from '@/queue/fulfillment.worker'
 import { OrderRepository } from '@/repositories/order.repository'
 import { ProductRepository } from '@/repositories/product.repository'
 import { getProvider } from '@/providers/provider.factory'
@@ -120,6 +120,34 @@ describe('Fulfillment Worker', () => {
       await flushPromises()
 
       expect(OrderRepository.updateStatus).not.toHaveBeenCalled()
+    })
+
+    it('marks the order as failed once the job has used all its attempts', async () => {
+      const job = makeFailedJob({ orderId: 'order-1', productId: 'prod-1', userId: 'user-1' })
+
+      await handleJobFailure(job as never, new Error('provider down'))
+
+      expect(OrderRepository.updateStatus).toHaveBeenCalledWith('order-1', 'FAILED')
+    })
+
+    it('leaves the order alone while the job still has attempts left', async () => {
+      const job = makeFailedJob({ orderId: 'order-1', productId: 'prod-1', userId: 'user-1' }, 1)
+
+      await handleJobFailure(job as never, new Error('provider down'))
+
+      expect(OrderRepository.updateStatus).not.toHaveBeenCalled()
+    })
+
+    it('logs instead of rejecting when the order cannot be marked as failed', async () => {
+      vi.mocked(OrderRepository.updateStatus).mockRejectedValueOnce(new Error('database unavailable'))
+      const job = makeFailedJob({ orderId: 'order-1', productId: 'prod-1', userId: 'user-1' })
+
+      await expect(handleJobFailure(job as never, new Error('provider down'))).resolves.toBeUndefined()
+
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining('could not mark order order-1 as FAILED'),
+        'database unavailable'
+      )
     })
   })
 })
